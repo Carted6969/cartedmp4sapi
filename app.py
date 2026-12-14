@@ -1,7 +1,6 @@
+import json
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
-from http.cookiejar import DefaultCookiePolicy
 from threading import Lock
 from urllib.parse import quote, unquote, urlparse
 
@@ -14,37 +13,28 @@ app = Flask(__name__)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 app.json.sort_keys = False
 
-UA = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36"
-
-HEADERS = {
-    "accept": "*/*",
-    "content-type": "application/json",
-    "origin": "https://cnvmp3.com",
-    "referer": "https://cnvmp3.com/v55",
+BASE_UPSTREAM = "https://oneforalldownloader.com"
+UA = (
+    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+)
+JSON_HEADERS = {
+    "Accept": "application/json, text/plain, */*",
+    "Content-Type": "application/json",
+    "Origin": BASE_UPSTREAM,
+    "Referer": f"{BASE_UPSTREAM}/",
 }
-
-DL_HEADERS = {
-    "referer": "https://cnvmp3.com/",
-    "accept-encoding": "identity",
+POLL_HEADERS = {
+    "Accept": "*/*",
+    "Origin": BASE_UPSTREAM,
+    "Referer": f"{BASE_UPSTREAM}/",
 }
-
-RETRY_STATUSES = frozenset((502, 503, 504, 520, 522, 524))
 
 YT_RE = re.compile(
     r"(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|embed/|live/)|youtu\.be/)([a-zA-Z0-9_-]{11})"
 )
 ID_RE = re.compile(r"^[a-zA-Z0-9_-]{11}$")
-UNSAFE_TITLE_RE = re.compile(r"[#?&|/<>:\"\\*]+")
-SPACE_RE = re.compile(r"\s+")
 SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._\- ()]+")
-
-
-class _NoCookies(DefaultCookiePolicy):
-    def set_ok(self, cookie, request):
-        return False
-
-    def return_ok(self, cookie, request):
-        return False
 
 
 class _TTLCache:
@@ -78,17 +68,23 @@ class _TTLCache:
             self._data[key] = (val, now + self._ttl)
 
 
-# Reusable stateless HTTP pool & worker threads (persist across warm instances)
-SESSION = requests.Session()
-SESSION.cookies.set_policy(_NoCookies())
+# Shared connection pool adapter; per-request sessions keep sticky cookies isolated
 _ADAPTER = HTTPAdapter(pool_connections=16, pool_maxsize=16)
-SESSION.mount("https://", _ADAPTER)
-SESSION.mount("http://", _ADAPTER)
-SESSION.headers.update({"user-agent": UA})
+DL_SESSION = requests.Session()
+DL_SESSION.mount("https://", _ADAPTER)
+DL_SESSION.mount("http://", _ADAPTER)
+DL_SESSION.headers.update({"User-Agent": UA, "Referer": f"{BASE_UPSTREAM}/"})
 
-EXECUTOR = ThreadPoolExecutor(max_workers=6)
-META_CACHE = _TTLCache(maxsize=512, ttl=21600)   # 6 hours
-RESULT_CACHE = _TTLCache(maxsize=256, ttl=900)   # 15 minutes
+# OneForAllDownloader expires files after ~15 minutes; cache verified links for 10 min
+RESULT_CACHE = _TTLCache(maxsize=256, ttl=600)
+
+
+def new_session():
+    s = requests.Session()
+    s.mount("https://", _ADAPTER)
+    s.mount("http://", _ADAPTER)
+    s.headers.update({"User-Agent": UA})
+    return s
 
 
 def parse_target(raw_url):
@@ -102,170 +98,267 @@ def parse_target(raw_url):
     return None, raw_url, False
 
 
-def fallback_title(target_url, youtube_id):
-    if youtube_id:
-        return youtube_id
-    host = (urlparse(target_url).hostname or "video").replace("www.", "").split(".")[0]
-    return f"{host}_{int(time.time())}"
+def make_proxy_url(base, server_path):
+    return f"{base}/proxy?target={quote(server_path, safe='')}"
 
 
-def sanitize_title_for_cnv(title, fallback):
-    cleaned = SPACE_RE.sub(" ", UNSAFE_TITLE_RE.sub(" ", title)).strip()
-    return cleaned[:100] or fallback
+def pick_video_quality(preview_data, requested_q):
+    heights = sorted({
+        int(f["height"])
+        for f in (preview_data.get("formats") or [])
+        if isinstance(f, dict) and str(f.get("height", "")).isdigit()
+    })
+    if not heights:
+        return str(requested_q or "1080")
+    if requested_q and requested_q.isdigit():
+        rq = int(requested_q)
+        if rq in heights:
+            return str(rq)
+        under = [h for h in heights if h <= rq]
+        if under:
+            return str(under[-1])
+    for pref in (1080, 720, 480, 360):
+        if pref in heights:
+            return str(pref)
+    return str(heights[-1])
 
 
-def sanitize_minecnv_url(target):
-    if "file=" not in target:
-        return target
-    prefix, raw_file = target.split("file=", 1)
-    encoded_file = quote(unquote(raw_file), safe="/")
-    return f"{prefix}file={encoded_file}"
-
-
-def post_cnv(endpoint, payload, timeout=20, retries=2):
-    url = f"https://cnvmp3.com/{endpoint}"
-    for attempt in range(retries + 1):
-        try:
-            r = SESSION.post(url, headers=HEADERS, json=payload, timeout=(4, timeout))
-            if r.status_code in RETRY_STATUSES and attempt < retries:
-                r.close()
-                time.sleep(0.5)
-                continue
-            r.raise_for_status()
-            return r.json()
-        except requests.RequestException:
-            if attempt < retries:
-                time.sleep(0.5)
-                continue
-            raise
-
-
-def is_download_valid(server_path):
-    url = sanitize_minecnv_url(server_path)
+def is_download_valid(url, session=None):
+    sess = session or DL_SESSION
     try:
-        with SESSION.get(
+        with sess.get(
             url,
-            headers={**DL_HEADERS, "Range": "bytes=0-15"},
+            headers={"Referer": f"{BASE_UPSTREAM}/", "Range": "bytes=0-15"},
             stream=True,
-            allow_redirects=False,
-            timeout=(3, 6),
+            allow_redirects=True,
+            timeout=(4, 8),
         ) as r:
             if r.status_code not in (200, 206):
                 return False
             ct = (r.headers.get("Content-Type") or "").lower()
-            if ct.startswith(("text/", "application/json")):
+            if ct.startswith(("text/html", "application/json")):
                 return False
             if r.status_code == 206:
-                _ = r.content  # Drain 16 bytes so the keep-alive socket returns to the pool
-                cr = r.headers.get("Content-Range", "")
-                if "/" in cr:
-                    total = cr.rsplit("/", 1)[-1].strip()
-                    if total.isdigit() and int(total) < 1024:
-                        return False
-            else:
-                cl = r.headers.get("Content-Length")
-                if cl and cl.isdigit() and int(cl) < 1024:
-                    return False
+                _ = r.content
             return True
     except requests.RequestException:
         return False
 
 
-def check_cache_entry(youtube_id, format_value, quality):
-    try:
-        cached = post_cnv(
-            "check_database.php",
-            {
-                "youtube_id": youtube_id,
-                "quality": quality,
-                "formatValue": format_value,
-            },
-            timeout=5,
-            retries=0,
-        )
-        if isinstance(cached, dict) and cached.get("success") is True and "data" in cached:
-            sp = cached["data"].get("server_path", "")
-            if sp and is_download_valid(sp):
-                return cached["data"]
-    except requests.RequestException:
-        pass
+def resolve_download_url(item, fmt, session):
+    for key in ("download_url", "file_url", "download_link", "direct_url", "public_url"):
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            v = val.strip()
+            if v.startswith("/"):
+                v = BASE_UPSTREAM + v
+            if v.startswith("http") and "oneforalldownloader.com" in v:
+                return v
+
+    filename = str(item.get("filename") or "").strip()
+    if not filename:
+        return None
+    for prefix in ("/downloads/", "downloads/", "/"):
+        if filename.startswith(prefix):
+            filename = filename[len(prefix):]
+
+    folder = str(item.get("folder") or "").strip().strip("/")
+    rel = f"{folder}/{filename}" if folder else filename
+    enc = quote(rel, safe="/")
+
+    prefixes = ("audio_download", "download") if fmt == "mp3" else ("download", "audio_download")
+    candidates = [f"{BASE_UPSTREAM}/{p}/{enc}" for p in prefixes]
+    for url in candidates:
+        if is_download_valid(url, session=session):
+            return url
+    return candidates[0]
+
+
+def _ts():
+    return str(int(time.time() * 1000))
+
+
+def sio_connect(session, deadline):
+    last_err = "Socket.IO handshake failed"
+    while time.monotonic() < deadline:
+        try:
+            r = session.get(
+                f"{BASE_UPSTREAM}/socket.io/",
+                params={"EIO": "4", "transport": "polling", "t": _ts()},
+                headers=POLL_HEADERS,
+                timeout=(4, min(10.0, max(2.0, deadline - time.monotonic()))),
+            )
+            if r.status_code == 200 and r.text.startswith("0"):
+                sid = json.loads(r.text[1:])["sid"]
+                r2 = session.post(
+                    f"{BASE_UPSTREAM}/socket.io/",
+                    params={"EIO": "4", "transport": "polling", "t": _ts(), "sid": sid},
+                    headers={**POLL_HEADERS, "Content-Type": "text/plain;charset=UTF-8"},
+                    data="40",
+                    timeout=(4, 8),
+                )
+                if r2.status_code == 200:
+                    return sid
+                last_err = f"Socket.IO connect status {r2.status_code}"
+            else:
+                last_err = f"Socket.IO handshake status {r.status_code}"
+        except Exception as e:
+            last_err = str(e)
+        time.sleep(0.5)
+    raise RuntimeError(last_err)
+
+
+def sio_emit(session, sid, event_name, payload=None):
+    body = "42" + json.dumps([event_name] if payload is None else [event_name, payload])
+    r = session.post(
+        f"{BASE_UPSTREAM}/socket.io/",
+        params={"EIO": "4", "transport": "polling", "t": _ts(), "sid": sid},
+        headers={**POLL_HEADERS, "Content-Type": "text/plain;charset=UTF-8"},
+        data=body,
+        timeout=(4, 8),
+    )
+    return r.status_code == 200
+
+
+def _match_in_collection(obj, target_uuid):
+    if isinstance(obj, dict):
+        if str(obj.get("uuid") or "") == target_uuid:
+            return obj
+        for v in obj.values():
+            if isinstance(v, dict) and str(v.get("uuid") or "") == target_uuid:
+                return v
+    elif isinstance(obj, list):
+        for v in obj:
+            if isinstance(v, dict) and str(v.get("uuid") or "") == target_uuid:
+                return v
     return None
 
+def wait_for_job(session, sid, target_uuid, deadline):
+    last_item = None
+    while time.monotonic() < deadline:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        try:
+            r = session.get(
+                f"{BASE_UPSTREAM}/socket.io/",
+                params={"EIO": "4", "transport": "polling", "t": _ts(), "sid": sid},
+                headers=POLL_HEADERS,
+                timeout=(4, min(15.0, max(2.0, rem))),
+            )
+        except requests.Timeout:
+            continue
+        except requests.RequestException:
+            sid = sio_connect(session, deadline)
+            sio_emit(session, sid, "subscribe", {"uuid": target_uuid})
+            sio_emit(session, sid, "resync")
+            continue
 
-def fetch_yt_title(target_url, youtube_id, fallback):
-    cached = META_CACHE.get(youtube_id)
-    if cached is not None:
-        return cached
-    try:
-        meta = post_cnv("get_video_data.php", {"url": target_url, "token": "1234"}, timeout=15, retries=1)
-        if isinstance(meta, dict) and meta.get("success") and meta.get("title"):
-            title = meta["title"]
-            META_CACHE.set(youtube_id, title)
-            return title
-    except requests.RequestException:
-        pass
-    return fallback
+        if r.status_code != 200:
+            # Site occasionally returns 504 on polling; reconnect and resync
+            sid = sio_connect(session, deadline)
+            sio_emit(session, sid, "subscribe", {"uuid": target_uuid})
+            sio_emit(session, sid, "resync")
+            continue
 
+        for pkt in r.text.split("\x1e"):
+            pkt = pkt.strip()
+            if not pkt or pkt == "6":
+                continue
+            if pkt == "2":
+                # Engine.IO ping -> respond with pong
+                try:
+                    session.post(
+                        f"{BASE_UPSTREAM}/socket.io/",
+                        params={"EIO": "4", "transport": "polling", "t": _ts(), "sid": sid},
+                        headers={**POLL_HEADERS, "Content-Type": "text/plain;charset=UTF-8"},
+                        data="3",
+                        timeout=(3, 5),
+                    )
+                except Exception:
+                    pass
+                continue
+            if not pkt.startswith("42"):
+                continue
 
-def save_to_cnv_db(youtube_id, server_path, quality, title, format_value):
-    try:
-        post_cnv(
-            "insert_to_database.php",
-            {
-                "youtube_id": youtube_id,
-                "server_path": server_path,
-                "quality": quality,
-                "title": title,
-                "formatValue": format_value,
-            },
-            timeout=4,
-            retries=0,
-        )
-    except Exception:
-        pass
+            try:
+                arr = json.loads(pkt[2:])
+            except Exception:
+                continue
+            if not isinstance(arr, list) or not arr:
+                continue
 
+            ev_name = str(arr[0]).lower()
+            ev_data = arr[1] if len(arr) > 1 else None
+            if isinstance(ev_data, str):
+                try:
+                    ev_data = json.loads(ev_data)
+                except Exception:
+                    pass
 
-def make_proxy_url(base, server_path):
-    return f"{base}/proxy?target={quote(sanitize_minecnv_url(server_path), safe='')}"
+            if ev_name in ("all", "done") and isinstance(ev_data, dict):
+                done_match = _match_in_collection(ev_data.get("done", ev_data), target_uuid)
+                if done_match and (done_match.get("filename") or done_match.get("download_url")):
+                    return done_match, None
+                q_match = _match_in_collection(ev_data.get("queue"), target_uuid)
+                if q_match:
+                    last_item = q_match
+                continue
+
+            if not isinstance(ev_data, dict):
+                continue
+            if str(ev_data.get("uuid") or "") != target_uuid:
+                continue
+
+            last_item = ev_data
+            status = str(ev_data.get("status") or "").lower()
+            err_msg = ev_data.get("error")
+
+            if err_msg or ev_name in ("error", "canceled") or status in ("error", "failed", "canceled"):
+                return None, str(err_msg or ev_data.get("msg") or f"Job {status or ev_name}")
+
+            if ev_name == "completed" or status in ("finished", "completed", "done"):
+                if ev_data.get("filename") or ev_data.get("download_url") or ev_data.get("file_url"):
+                    return ev_data, None
+
+    if last_item:
+        st = last_item.get("status") or "queued"
+        pct = last_item.get("percent")
+        extra = f" ({pct}%)" if pct is not None else ""
+        return None, f"Timed out waiting for conversion (last status: {st}{extra})"
+    return None, "Timed out waiting for oneforalldownloader.com"
 
 
 @app.route("/")
 def health():
-    return jsonify({"status": "ok"})
+    return jsonify({"status": "ok", "backend": "oneforalldownloader"})
 
 
 @app.route("/proxy")
 def proxy_file():
-    target = request.args.get("target")
+    target = (request.args.get("target") or "").strip()
     if not target:
         return jsonify({"error": "Missing target"}), 400
 
-    safe_target = sanitize_minecnv_url(target)
-    parsed = urlparse(safe_target)
+    parsed = urlparse(target)
     host = (parsed.hostname or "").lower()
-    if parsed.scheme not in ("http", "https") or not (host == "minecnv.com" or host.endswith(".minecnv.com")):
+    if parsed.scheme not in ("http", "https") or not (
+        host == "oneforalldownloader.com" or host.endswith(".oneforalldownloader.com")
+    ):
         return jsonify({"error": "Invalid host"}), 403
 
     r = None
     try:
-        r = SESSION.get(
-            safe_target,
-            headers=DL_HEADERS,
-            stream=True,
-            allow_redirects=False,
-            timeout=(4, 25),
-        )
-
+        r = DL_SESSION.get(target, stream=True, allow_redirects=True, timeout=(5, 30))
         if r.status_code != 200:
             status = r.status_code
-            loc = r.headers.get("Location")
             r.close()
-            return jsonify({"error": "Upstream rejected download", "status": status, "location": loc}), 502
+            return jsonify({"error": "Upstream rejected download", "status": status}), 502
 
-        ct = (r.headers.get("Content-Type") or "").lower()
+        ct = r.headers.get("Content-Type", "application/octet-stream")
         cl = r.headers.get("Content-Length")
-        if ct.startswith(("text/", "application/json")) or (cl and cl.isdigit() and int(cl) < 1024):
-            preview = r.text[:300]
+        if ct.lower().startswith(("text/html", "application/json")):
+            preview = r.text[:250]
             r.close()
             return jsonify({
                 "error": "Upstream returned an expired or invalid file",
@@ -273,13 +366,13 @@ def proxy_file():
                 "upstream_body": preview,
             }), 502
 
-        raw_name = unquote(target.split("file=", 1)[1]).lstrip("/") if "file=" in target else "download.mp4"
+        raw_name = unquote(parsed.path.rsplit("/", 1)[-1]) or "download.mp4"
         safe_name = SAFE_NAME_RE.sub("_", raw_name).strip() or "download.mp4"
 
         out_headers = {
-            "Content-Type": r.headers.get("Content-Type", "application/octet-stream"),
+            "Content-Type": ct,
             "Content-Disposition": f'attachment; filename="{safe_name}"',
-            "Cache-Control": "private, max-age=1800",
+            "Cache-Control": "private, max-age=600",
         }
         if cl:
             out_headers["Content-Length"] = cl
@@ -308,100 +401,114 @@ def get_video():
     base = request.host_url.rstrip("/")
     youtube_id, target_url, is_youtube = parse_target(raw_url)
     fmt = request.args.get("format", "mp4").lower().strip()
-    format_value = 1 if fmt == "mp3" else 0
-    qualities = (0, 320, 128) if format_value == 1 else (1080, 720)
-    current_step = "init"
+    if fmt not in ("mp4", "mp3"):
+        fmt = "mp4"
+    req_q = (request.args.get("quality") or "").strip()
 
     try:
-        # 1. Fast in-memory hit for recently verified conversions
-        if is_youtube:
-            mem_hit = RESULT_CACHE.get((youtube_id, format_value))
-            if mem_hit is not None:
-                data = {**mem_hit, "proxy_url": make_proxy_url(base, mem_hit["server_path"])}
-                resp = jsonify({"success": True, "cached": True, "data": data})
-                resp.headers["Cache-Control"] = "public, s-maxage=300, stale-while-revalidate=600"
-                return resp
+        budget = max(15.0, min(55.0, float(request.args.get("timeout") or 52.0)))
+    except Exception:
+        budget = 52.0
+    deadline = time.monotonic() + budget
 
-        fb_title = fallback_title(target_url, youtube_id)
-        meta_fut = None
+    cache_key = (youtube_id or target_url, fmt, req_q or ("192" if fmt == "mp3" else "1080"))
+    mem_hit = RESULT_CACHE.get(cache_key)
+    if mem_hit is not None and is_download_valid(mem_hit["server_path"]):
+        return jsonify({
+            "success": True,
+            "cached": True,
+            "data": {**mem_hit, "proxy_url": make_proxy_url(base, mem_hit["server_path"])},
+        })
 
-        # 2. Check all qualities in CnvMP3 DB concurrently while pre-fetching title
-        if is_youtube:
-            current_step = "check_database.php"
-            if META_CACHE.get(youtube_id) is None:
-                meta_fut = EXECUTOR.submit(fetch_yt_title, target_url, youtube_id, fb_title)
+    session = new_session()
+    step = "preview"
+    try:
+        # 1. Fetch preview metadata & job UUID
+        pr = session.post(
+            f"{BASE_UPSTREAM}/preview",
+            headers=JSON_HEADERS,
+            json={"url": target_url, "playlist_item_limit": 100},
+            timeout=(5, 20),
+        )
+        pr.raise_for_status()
+        preview = pr.json()
+        job_uuid = str(preview.get("uuid") or "").strip()
+        if not job_uuid:
+            return jsonify({"success": False, "step": step, "error": "No UUID from /preview", "details": preview}), 502
 
-            cache_futs = [
-                EXECUTOR.submit(check_cache_entry, youtube_id, format_value, q)
-                for q in qualities
-            ]
-            for fut in cache_futs:
-                hit = fut.result()
-                if hit is not None:
-                    RESULT_CACHE.set((youtube_id, format_value), hit)
-                    data = {**hit, "proxy_url": make_proxy_url(base, hit["server_path"])}
-                    resp = jsonify({"success": True, "cached": True, "data": data})
-                    resp.headers["Cache-Control"] = "public, s-maxage=300, stale-while-revalidate=600"
-                    return resp
+        title = str(preview.get("title") or youtube_id or "video").strip()
 
-        # 3. Resolve title (already fetched in parallel for YouTube)
-        if is_youtube:
-            title = META_CACHE.get(youtube_id)
-            if title is None:
-                title = meta_fut.result() if meta_fut is not None else fb_title
+        if fmt == "mp3":
+            add_format = "mp3"
+            used_q = req_q if req_q in ("64", "128", "192", "256", "320") else "192"
         else:
-            title = fb_title
+            avail_fmts = [str(x).lower() for x in (preview.get("available_video_formats") or [])]
+            add_format = "mp4" if "mp4" in avail_fmts else "any"
+            used_q = pick_video_quality(preview, req_q or "1080")
 
-        cnv_title = sanitize_title_for_cnv(title, fb_title)
+        # 2. Open Socket.IO polling session and subscribe BEFORE queuing so instant hits aren't missed
+        step = "socket_connect"
+        sid = sio_connect(session, deadline)
+        sio_emit(session, sid, "subscribe", {"uuid": job_uuid})
 
-        # 4. Convert video
-        current_step = "download_video_ucep.php"
-        dl_link = None
-        used_q = qualities[0]
-        last_res = {}
+        # 3. Enqueue download
+        step = "add"
+        add_payload = {
+            "url": target_url,
+            "quality": used_q,
+            "format": add_format,
+            "folder": "",
+            "custom_name_prefix": "",
+            "playlist_strict_mode": False,
+            "playlist_item_limit": 100,
+            "uuid": job_uuid,
+            "preview_info": preview,
+        }
+        ar = session.post(
+            f"{BASE_UPSTREAM}/add",
+            headers=JSON_HEADERS,
+            json=add_payload,
+            timeout=(5, 15),
+        )
+        ar.raise_for_status()
+        add_res = ar.json()
+        if add_res.get("status") != "ok":
+            return jsonify({"success": False, "step": step, "error": "Failed to queue download", "details": add_res}), 502
 
-        for q in qualities:
-            last_res = post_cnv(
-                "download_video_ucep.php",
-                {
-                    "url": target_url,
-                    "quality": q,
-                    "title": cnv_title,
-                    "formatValue": format_value,
-                },
-                timeout=60,
-                retries=2,
-            )
-            if isinstance(last_res, dict) and last_res.get("success") is True and last_res.get("download_link"):
-                dl_link = last_res["download_link"]
-                used_q = q
-                break
-            if isinstance(last_res, dict) and last_res.get("errorType") == 4:
-                break
+        # Re-emit subscribe after /add in case the room only attaches once queued
+        sio_emit(session, sid, "subscribe", {"uuid": job_uuid})
 
-        if not dl_link:
-            return jsonify({"success": False, "step": current_step, "error": "Conversion failed", "details": last_res}), 502
+        # 4. Wait for completion event
+        step = "wait_complete"
+        done_item, err = wait_for_job(session, sid, job_uuid, deadline)
+        if err or not done_item:
+            return jsonify({"success": False, "step": step, "error": err or "Conversion failed"}), 502
+
+        dl_url = resolve_download_url(done_item, fmt, session)
+        if not dl_url:
+            return jsonify({
+                "success": False,
+                "step": "resolve_url",
+                "error": "Download completed without a file URL",
+                "details": done_item,
+            }), 502
 
         result_data = {
             "title": title,
-            "server_path": dl_link,
-            "quality": str(used_q),
-            "youtube_id": youtube_id,
+            "filename": done_item.get("filename") or "",
+            "server_path": dl_url,
+            "quality": used_q,
+            "youtube_id": youtube_id if is_youtube else None,
         }
+        RESULT_CACHE.set(cache_key, result_data)
 
-        if is_youtube:
-            RESULT_CACHE.set((youtube_id, format_value), result_data)
-            EXECUTOR.submit(save_to_cnv_db, youtube_id, dl_link, used_q, cnv_title, format_value)
-
-        resp = jsonify({
+        return jsonify({
             "success": True,
             "cached": False,
-            "data": {**result_data, "proxy_url": make_proxy_url(base, dl_link)},
+            "data": {**result_data, "proxy_url": make_proxy_url(base, dl_url)},
         })
-        resp.headers["Cache-Control"] = "public, s-maxage=300, stale-while-revalidate=600"
-        return resp
     except Exception as e:
-        return jsonify({"success": False, "step": current_step, "error": str(e)}), 502
+        return jsonify({"success": False, "step": step, "error": str(e)}), 502
 
 
 if __name__ == "__main__":
