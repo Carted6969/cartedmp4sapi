@@ -2,12 +2,13 @@ import json
 import re
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from urllib.parse import quote, unquote, urlparse
 
-import requests
+import httpx
+import websocket
 from flask import Flask, Response, jsonify, request
-from requests.adapters import HTTPAdapter
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 app = Flask(__name__)
@@ -15,6 +16,7 @@ app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 app.json.sort_keys = False
 
 BASE_UPSTREAM = "https://oneforalldownloader.com"
+WS_UPSTREAM = "wss://oneforalldownloader.com/socket.io/?EIO=4&transport=websocket"
 UA = (
     "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
@@ -43,6 +45,7 @@ YT_RE = re.compile(
 )
 ID_RE = re.compile(r"^[a-zA-Z0-9_-]{11}$")
 SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._\- ()]+")
+RETRY_CODES = frozenset((429, 502, 503, 504))
 
 
 class _TTLCache:
@@ -76,21 +79,27 @@ class _TTLCache:
             self._data[key] = (val, now + self._ttl)
 
 
-_ADAPTER = HTTPAdapter(pool_connections=16, pool_maxsize=16)
-DL_SESSION = requests.Session()
-DL_SESSION.mount("https://", _ADAPTER)
-DL_SESSION.mount("http://", _ADAPTER)
-DL_SESSION.headers.update({"User-Agent": UA, "Referer": f"{BASE_UPSTREAM}/"})
+_LIMITS = httpx.Limits(max_connections=32, max_keepalive_connections=16)
+DL_CLIENT = httpx.Client(
+    http2=True,
+    limits=_LIMITS,
+    headers={"User-Agent": UA, "Referer": f"{BASE_UPSTREAM}/"},
+    timeout=httpx.Timeout(connect=6.0, read=30.0, write=10.0, pool=6.0),
+)
+EXECUTOR = ThreadPoolExecutor(max_workers=4)
 
+# Cache verified downloads (10 min) and /preview metadata (4 min)
 RESULT_CACHE = _TTLCache(maxsize=256, ttl=600)
+PREVIEW_CACHE = _TTLCache(maxsize=256, ttl=240)
 
 
-def new_session():
-    s = requests.Session()
-    s.mount("https://", _ADAPTER)
-    s.mount("http://", _ADAPTER)
-    s.headers.update({"User-Agent": UA})
-    return s
+def new_client():
+    return httpx.Client(
+        http2=True,
+        limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+        headers={"User-Agent": UA},
+        timeout=httpx.Timeout(connect=6.0, read=60.0, write=10.0, pool=6.0),
+    )
 
 
 def parse_target(raw_url):
@@ -129,29 +138,28 @@ def pick_video_quality(preview_data, requested_q):
     return str(heights[-1])
 
 
-def is_download_valid(url, session=None):
-    sess = session or DL_SESSION
+def is_download_valid(url):
     try:
-        with sess.get(
+        with DL_CLIENT.stream(
+            "GET",
             url,
             headers={"Referer": f"{BASE_UPSTREAM}/", "Range": "bytes=0-15"},
-            stream=True,
-            allow_redirects=True,
-            timeout=(4, 8),
+            follow_redirects=True,
+            timeout=httpx.Timeout(connect=5.0, read=8.0, write=5.0, pool=5.0),
         ) as r:
             if r.status_code not in (200, 206):
                 return False
-            ct = (r.headers.get("Content-Type") or "").lower()
+            ct = (r.headers.get("content-type") or "").lower()
             if ct.startswith(("text/html", "application/json")):
                 return False
             if r.status_code == 206:
-                _ = r.content
+                r.read()
             return True
-    except requests.RequestException:
+    except Exception:
         return False
 
 
-def resolve_download_url(item, fmt, session):
+def resolve_download_url(item, fmt):
     for key in ("download_url", "file_url", "download_link", "direct_url", "public_url"):
         val = item.get(key)
         if isinstance(val, str) and val.strip():
@@ -174,9 +182,15 @@ def resolve_download_url(item, fmt, session):
 
     prefixes = ("audio_download", "download") if fmt == "mp3" else ("download", "audio_download")
     candidates = [f"{BASE_UPSTREAM}/{p}/{enc}" for p in prefixes]
-    for url in candidates:
-        if is_download_valid(url, session=session):
-            return url
+
+    # Probe both URL paths in parallel
+    futs = [EXECUTOR.submit(is_download_valid, u) for u in candidates]
+    for url, fut in zip(candidates, futs):
+        try:
+            if fut.result(timeout=9):
+                return url
+        except Exception:
+            pass
     return candidates[0]
 
 
@@ -184,52 +198,33 @@ def _ts():
     return str(int(time.time() * 1000))
 
 
-def sio_connect(session, deadline, max_tries=2):
-    last_err = "Socket.IO handshake failed"
-    for _ in range(max_tries):
+def post_upstream_json(client, endpoint, payload, read_timeout, deadline, max_tries=2):
+    last_err = f"Failed calling {endpoint}"
+    for attempt in range(max_tries):
         rem = deadline - time.monotonic()
-        if rem <= 1:
+        if rem <= 3.0:
             break
+        rt = min(float(read_timeout), max(5.0, rem - 2.0))
         try:
-            r = session.get(
-                f"{BASE_UPSTREAM}/socket.io/",
-                params={"EIO": "4", "transport": "polling", "t": _ts()},
-                headers=POLL_HEADERS,
-                timeout=(4, min(8.0, rem)),
+            r = client.post(
+                f"{BASE_UPSTREAM}{endpoint}",
+                headers=JSON_HEADERS,
+                json=payload,
+                timeout=httpx.Timeout(connect=6.0, read=rt, write=15.0, pool=6.0),
             )
-            if r.status_code == 200 and r.text.startswith("0"):
-                sid = json.loads(r.text[1:])["sid"]
-                r2 = session.post(
-                    f"{BASE_UPSTREAM}/socket.io/",
-                    params={"EIO": "4", "transport": "polling", "t": _ts(), "sid": sid},
-                    headers={**POLL_HEADERS, "Content-Type": "text/plain;charset=UTF-8"},
-                    data="40",
-                    timeout=(4, 8),
-                )
-                if r2.status_code == 200:
-                    return sid
-                last_err = f"Socket.IO connect status {r2.status_code}"
-            else:
-                last_err = f"Socket.IO handshake status {r.status_code}"
+            if r.status_code in RETRY_CODES and attempt + 1 < max_tries:
+                last_err = f"HTTP {r.status_code} from {endpoint}"
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            r.raise_for_status()
+            return json.loads(r.text), None
+        except httpx.TimeoutException:
+            last_err = f"{endpoint} timed out after {int(rt)}s"
         except Exception as e:
             last_err = str(e)
-        time.sleep(0.4)
-    raise RuntimeError(last_err)
-
-
-def sio_emit(session, sid, event_name, payload=None):
-    body = "42" + json.dumps([event_name] if payload is None else [event_name, payload])
-    try:
-        r = session.post(
-            f"{BASE_UPSTREAM}/socket.io/",
-            params={"EIO": "4", "transport": "polling", "t": _ts(), "sid": sid},
-            headers={**POLL_HEADERS, "Content-Type": "text/plain;charset=UTF-8"},
-            data=body,
-            timeout=(4, 8),
-        )
-        return r.status_code == 200
-    except Exception:
-        return False
+        if attempt + 1 < max_tries and time.monotonic() + 4.0 < deadline:
+            time.sleep(1.0)
+    return None, last_err
 
 
 def _is_match(item, target_uuid, yt_id, target_url):
@@ -260,130 +255,298 @@ def _find_match(obj, target_uuid, yt_id, target_url):
                 return v
     return None
 
-def wait_for_job(session, sid, target_uuid, yt_id, target_url, deadline):
-    last_item = None
-    active_uuid = target_uuid
 
+def _has_file(item):
+    return bool(item.get("filename") or item.get("download_url") or item.get("file_url"))
+
+
+def _handle_sio_packet(pkt, state, emit_fn):
+    """Returns (done_item, error_msg, updated_flag)."""
+    if not pkt.startswith("42"):
+        return None, None, False
+    try:
+        arr = json.loads(pkt[2:])
+    except Exception:
+        return None, None, False
+    if not isinstance(arr, list) or not arr:
+        return None, None, False
+
+    ev_name = str(arr[0]).lower()
+    ev_data = arr[1] if len(arr) > 1 else None
+    if isinstance(ev_data, str):
+        try:
+            ev_data = json.loads(ev_data)
+        except Exception:
+            pass
+
+    if ev_name in ("all", "done") and isinstance(ev_data, dict):
+        done_match = _find_match(
+            ev_data.get("done", ev_data), state["uuid"], state["yt_id"], state["url"]
+        )
+        if done_match and _has_file(done_match):
+            return done_match, None, True
+        q_match = _find_match(ev_data.get("queue"), state["uuid"], state["yt_id"], state["url"])
+        if q_match:
+            state["last"] = q_match
+        return None, None, False
+
+    if not _is_match(ev_data, state["uuid"], state["yt_id"], state["url"]):
+        return None, None, False
+
+    ev_uuid = str(ev_data.get("uuid") or "")
+    if ev_uuid and ev_uuid != state["uuid"]:
+        state["uuid"] = ev_uuid
+        emit_fn("subscribe", {"uuid": ev_uuid})
+
+    state["last"] = ev_data
+    status = str(ev_data.get("status") or "").lower()
+    err_msg = ev_data.get("error")
+
+    if err_msg or ev_name in ("error", "canceled") or status in ("error", "failed", "canceled"):
+        return None, str(err_msg or ev_data.get("msg") or f"Job {status or ev_name}"), True
+
+    if (ev_name == "completed" or status in ("finished", "completed", "done")) and _has_file(ev_data):
+        return ev_data, None, True
+
+    return None, None, False
+
+def ws_open(cookies_header=""):
+    hdrs = [f"User-Agent: {UA}"]
+    if cookies_header:
+        hdrs.append(f"Cookie: {cookies_header}")
+    ws = websocket.create_connection(
+        WS_UPSTREAM,
+        timeout=10,
+        origin=BASE_UPSTREAM,
+        header=hdrs,
+    )
+    buffered = []
+    first = ws.recv()
+    if not isinstance(first, str) or not first.startswith("0"):
+        ws.close()
+        raise RuntimeError("Invalid Engine.IO WebSocket open packet")
+    ws.send("40")
+    for _ in range(6):
+        msg = ws.recv()
+        if not isinstance(msg, str):
+            continue
+        if msg == "2":
+            ws.send("3")
+        elif msg.startswith("40"):
+            return ws, buffered
+        elif msg.startswith("42"):
+            buffered.append(msg)
+    return ws, buffered
+
+
+def ws_emit(ws, event_name, payload=None):
+    body = "42" + json.dumps([event_name] if payload is None else [event_name, payload])
+    try:
+        ws.send(body)
+        return True
+    except Exception:
+        return False
+
+
+def wait_via_ws(ws, buffered, cookies_header, state, deadline):
+    def emit_fn(ev, data=None):
+        ws_emit(ws, ev, data)
+
+    # Check any packets received during handshake
+    for pkt in buffered:
+        done, err, finished = _handle_sio_packet(pkt, state, emit_fn)
+        if finished:
+            return done, err
+
+    backoff = 0.6
     while time.monotonic() < deadline:
         rem = deadline - time.monotonic()
         if rem <= 0:
             break
         try:
-            r = session.get(
+            ws.settimeout(min(15.0, max(1.0, rem)))
+            pkt = ws.recv()
+            if not isinstance(pkt, str):
+                continue
+            backoff = 0.6
+            if pkt == "2":
+                ws.send("3")
+                continue
+            done, err, finished = _handle_sio_packet(pkt, state, emit_fn)
+            if finished:
+                return done, err
+        except websocket.WebSocketTimeoutException:
+            continue
+        except Exception:
+            try:
+                ws.close()
+            except Exception:
+                pass
+            if time.monotonic() + backoff >= deadline:
+                break
+            time.sleep(backoff)
+            backoff = min(backoff * 2.0, 4.0)
+            try:
+                ws, new_buf = ws_open(cookies_header)
+                ws_emit(ws, "subscribe", {"uuid": state["uuid"]})
+                ws_emit(ws, "resync")
+                for bp in new_buf:
+                    done, err, finished = _handle_sio_packet(bp, state, emit_fn)
+                    if finished:
+                        return done, err
+            except Exception:
+                continue
+
+    return None, _timeout_msg(state)
+
+
+def sio_poll_connect(client, deadline):
+    last_err = "Socket.IO polling handshake failed"
+    for _ in range(3):
+        rem = deadline - time.monotonic()
+        if rem <= 2.0:
+            break
+        try:
+            r = client.get(
+                f"{BASE_UPSTREAM}/socket.io/",
+                params={"EIO": "4", "transport": "polling", "t": _ts()},
+                headers=POLL_HEADERS,
+                timeout=httpx.Timeout(connect=5.0, read=min(10.0, rem), write=5.0, pool=5.0),
+            )
+            if r.status_code == 200 and r.text.startswith("0"):
+                sid = json.loads(r.text[1:])["sid"]
+                r2 = client.post(
+                    f"{BASE_UPSTREAM}/socket.io/",
+                    params={"EIO": "4", "transport": "polling", "t": _ts(), "sid": sid},
+                    headers={**POLL_HEADERS, "Content-Type": "text/plain;charset=UTF-8"},
+                    content="40",
+                    timeout=httpx.Timeout(connect=5.0, read=8.0, write=5.0, pool=5.0),
+                )
+                if r2.status_code == 200:
+                    return sid
+            last_err = f"Socket.IO handshake HTTP {r.status_code}"
+        except Exception as e:
+            last_err = str(e)
+        time.sleep(0.5)
+    raise RuntimeError(last_err)
+
+
+def sio_poll_emit(client, sid, event_name, payload=None):
+    body = "42" + json.dumps([event_name] if payload is None else [event_name, payload])
+    try:
+        r = client.post(
+            f"{BASE_UPSTREAM}/socket.io/",
+            params={"EIO": "4", "transport": "polling", "t": _ts(), "sid": sid},
+            headers={**POLL_HEADERS, "Content-Type": "text/plain;charset=UTF-8"},
+            content=body,
+            timeout=httpx.Timeout(connect=5.0, read=8.0, write=5.0, pool=5.0),
+        )
+        return r.status_code == 200
+    except Exception:
+        return False
+
+
+def wait_via_polling(client, sid, state, deadline):
+    def emit_fn(ev, data=None):
+        sio_poll_emit(client, sid, ev, data)
+
+    backoff = 0.6
+    while time.monotonic() < deadline:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        try:
+            r = client.get(
                 f"{BASE_UPSTREAM}/socket.io/",
                 params={"EIO": "4", "transport": "polling", "t": _ts(), "sid": sid},
                 headers=POLL_HEADERS,
-                timeout=(4, min(14.0, max(2.0, rem))),
+                timeout=httpx.Timeout(connect=5.0, read=min(15.0, max(2.0, rem)), write=5.0, pool=5.0),
             )
-        except requests.Timeout:
-            continue
-        except requests.RequestException:
-            sid = sio_connect(session, deadline)
-            sio_emit(session, sid, "subscribe", {"uuid": active_uuid})
-            sio_emit(session, sid, "resync")
-            continue
-
-        if r.status_code != 200:
-            sid = sio_connect(session, deadline)
-            sio_emit(session, sid, "subscribe", {"uuid": active_uuid})
-            sio_emit(session, sid, "resync")
-            continue
-
-        for pkt in r.text.split("\x1e"):
-            pkt = pkt.strip()
-            if not pkt or pkt == "6":
+            if r.status_code != 200:
+                time.sleep(backoff)
+                backoff = min(backoff * 2.0, 4.0)
+                sid = sio_poll_connect(client, deadline)
+                sio_poll_emit(client, sid, "subscribe", {"uuid": state["uuid"]})
+                sio_poll_emit(client, sid, "resync")
                 continue
-            if pkt == "2":
-                try:
-                    session.post(
-                        f"{BASE_UPSTREAM}/socket.io/",
-                        params={"EIO": "4", "transport": "polling", "t": _ts(), "sid": sid},
-                        headers={**POLL_HEADERS, "Content-Type": "text/plain;charset=UTF-8"},
-                        data="3",
-                        timeout=(3, 5),
-                    )
-                except Exception:
-                    pass
-                continue
-            if not pkt.startswith("42"):
-                continue
-
+            backoff = 0.6
+            for raw in r.text.split("\x1e"):
+                pkt = raw.strip()
+                if not pkt or pkt == "6":
+                    continue
+                if pkt == "2":
+                    try:
+                        client.post(
+                            f"{BASE_UPSTREAM}/socket.io/",
+                            params={"EIO": "4", "transport": "polling", "t": _ts(), "sid": sid},
+                            headers={**POLL_HEADERS, "Content-Type": "text/plain;charset=UTF-8"},
+                            content="3",
+                            timeout=5.0,
+                        )
+                    except Exception:
+                        pass
+                    continue
+                done, err, finished = _handle_sio_packet(pkt, state, emit_fn)
+                if finished:
+                    return done, err
+        except httpx.TimeoutException:
+            continue
+        except Exception:
+            time.sleep(backoff)
+            backoff = min(backoff * 2.0, 4.0)
             try:
-                arr = json.loads(pkt[2:])
+                sid = sio_poll_connect(client, deadline)
+                sio_poll_emit(client, sid, "subscribe", {"uuid": state["uuid"]})
+                sio_poll_emit(client, sid, "resync")
             except Exception:
                 continue
-            if not isinstance(arr, list) or not arr:
-                continue
 
-            ev_name = str(arr[0]).lower()
-            ev_data = arr[1] if len(arr) > 1 else None
-            if isinstance(ev_data, str):
-                try:
-                    ev_data = json.loads(ev_data)
-                except Exception:
-                    pass
+    return None, _timeout_msg(state)
 
-            if ev_name in ("all", "done") and isinstance(ev_data, dict):
-                done_match = _find_match(ev_data.get("done", ev_data), active_uuid, yt_id, target_url)
-                if done_match and (done_match.get("filename") or done_match.get("download_url")):
-                    return done_match, None
-                q_match = _find_match(ev_data.get("queue"), active_uuid, yt_id, target_url)
-                if q_match:
-                    last_item = q_match
-                continue
 
-            if not _is_match(ev_data, active_uuid, yt_id, target_url):
-                continue
-
-            # If server assigned its own UUID on /add, lock onto it
-            ev_uuid = str(ev_data.get("uuid") or "")
-            if ev_uuid and ev_uuid != active_uuid:
-                active_uuid = ev_uuid
-                sio_emit(session, sid, "subscribe", {"uuid": active_uuid})
-
-            last_item = ev_data
-            status = str(ev_data.get("status") or "").lower()
-            err_msg = ev_data.get("error")
-
-            if err_msg or ev_name in ("error", "canceled") or status in ("error", "failed", "canceled"):
-                return None, str(err_msg or ev_data.get("msg") or f"Job {status or ev_name}")
-
-            if ev_name == "completed" or status in ("finished", "completed", "done"):
-                if ev_data.get("filename") or ev_data.get("download_url") or ev_data.get("file_url"):
-                    return ev_data, None
-
-    if last_item:
-        st = last_item.get("status") or "queued"
-        pct = last_item.get("percent")
+def _timeout_msg(state):
+    last = state.get("last")
+    if isinstance(last, dict):
+        st = last.get("status") or "queued"
+        pct = last.get("percent")
         extra = f" ({pct}%)" if pct is not None else ""
-        return None, f"Timed out waiting for conversion (last status: {st}{extra})"
-    return None, "Timed out waiting for oneforalldownloader.com"
+        return f"Timed out waiting for conversion (last status: {st}{extra})"
+    return "Timed out waiting for oneforalldownloader.com"
 
 
 @app.route("/")
 def health():
-    return jsonify({"status": "ok", "backend": "oneforalldownloader"})
+    return jsonify({"status": "ok", "backend": "oneforalldownloader-h2-ws"})
 
 
 @app.route("/ping")
 def ping_upstream():
     t0 = time.monotonic()
+    ws_ok = False
     try:
-        r = DL_SESSION.get(
+        ws, _ = ws_open()
+        ws.close()
+        ws_ok = True
+    except Exception:
+        ws_ok = False
+    try:
+        r = DL_CLIENT.get(
             f"{BASE_UPSTREAM}/socket.io/",
             params={"EIO": "4", "transport": "polling", "t": _ts()},
             headers=POLL_HEADERS,
-            timeout=(4, 8),
+            timeout=10.0,
         )
         return jsonify({
             "ok": r.status_code == 200,
+            "ws_ok": ws_ok,
+            "http_version": r.http_version,
             "status": r.status_code,
             "ms": int((time.monotonic() - t0) * 1000),
-            "preview": r.text[:120],
         }), (200 if r.status_code == 200 else 502)
     except Exception as e:
         return jsonify({
             "ok": False,
+            "ws_ok": ws_ok,
             "ms": int((time.monotonic() - t0) * 1000),
             "error": str(e),
         }), 502
@@ -402,19 +565,25 @@ def proxy_file():
     ):
         return jsonify({"error": "Invalid host"}), 403
 
-    r = None
+    stream_ctx = None
     try:
-        r = DL_SESSION.get(target, stream=True, allow_redirects=True, timeout=(5, 30))
+        stream_ctx = DL_CLIENT.stream(
+            "GET",
+            target,
+            headers={"Referer": f"{BASE_UPSTREAM}/", "Accept-Encoding": "identity"},
+            follow_redirects=True,
+        )
+        r = stream_ctx.__enter__()
         if r.status_code != 200:
             status = r.status_code
-            r.close()
+            stream_ctx.__exit__(None, None, None)
             return jsonify({"error": "Upstream rejected download", "status": status}), 502
 
-        ct = r.headers.get("Content-Type", "application/octet-stream")
-        cl = r.headers.get("Content-Length")
+        ct = r.headers.get("content-type", "application/octet-stream")
+        cl = r.headers.get("content-length")
         if ct.lower().startswith(("text/html", "application/json")):
-            preview = r.text[:250]
-            r.close()
+            preview = r.read()[:250].decode("utf-8", errors="replace")
+            stream_ctx.__exit__(None, None, None)
             return jsonify({
                 "error": "Upstream returned an expired or invalid file",
                 "content_type": ct,
@@ -432,18 +601,21 @@ def proxy_file():
         if cl:
             out_headers["Content-Length"] = cl
 
-        def generate(resp=r):
+        def generate(ctx=stream_ctx, resp=r):
             try:
-                for chunk in resp.iter_content(chunk_size=131072):
+                for chunk in resp.iter_bytes(chunk_size=131072):
                     if chunk:
                         yield chunk
             finally:
-                resp.close()
+                ctx.__exit__(None, None, None)
 
         return Response(generate(), headers=out_headers)
     except Exception as e:
-        if r is not None:
-            r.close()
+        if stream_ctx is not None:
+            try:
+                stream_ctx.__exit__(None, None, None)
+            except Exception:
+                pass
         return jsonify({"error": str(e)}), 502
 
 
@@ -460,10 +632,11 @@ def get_video():
         fmt = "mp4"
     req_q = (request.args.get("quality") or "").strip()
 
+    # 180s default budget (runs inside Vercel Hobby's 300s Fluid Compute limit)
     try:
-        budget = max(15.0, min(55.0, float(request.args.get("timeout") or 52.0)))
+        budget = max(20.0, min(260.0, float(request.args.get("timeout") or 180.0)))
     except Exception:
-        budget = 52.0
+        budget = 180.0
     deadline = time.monotonic() + budget
 
     used_q = (
@@ -481,123 +654,136 @@ def get_video():
             "data": {**mem_hit, "proxy_url": make_proxy_url(base, mem_hit["server_path"])},
         })
 
-    session = new_session()
-    step = "socket_connect"
-    try:
-        # 1. Fast Socket.IO connect first (fails in <=8s if Vercel IP is blocked)
-        sid = sio_connect(session, deadline)
+    step = "preview"
+    ws = None
+    with new_client() as client:
+        try:
+            # 1. Fetch /preview FIRST (with 75s timeout & 4-min cache) so WS doesn't sit idle
+            prev_key = youtube_id or target_url
+            preview = PREVIEW_CACHE.get(prev_key)
+            if preview is None:
+                preview, prev_err = post_upstream_json(
+                    client,
+                    "/preview",
+                    {"url": target_url, "playlist_item_limit": 100},
+                    read_timeout=75,
+                    deadline=deadline,
+                    max_tries=2,
+                )
+                if not isinstance(preview, dict):
+                    return jsonify({
+                        "success": False,
+                        "step": step,
+                        "error": prev_err or "Preview failed",
+                    }), 502
+                PREVIEW_CACHE.set(prev_key, preview)
 
-        # 2. Fast path: try POST /add directly without waiting for /preview
-        step = "add_direct"
-        job_uuid = str(uuid.uuid4())
-        title = youtube_id or "video"
-        sio_emit(session, sid, "subscribe", {"uuid": job_uuid})
-
-        add_payload = {
-            "url": target_url,
-            "quality": used_q,
-            "format": add_format,
-            "folder": "",
-            "custom_name_prefix": "",
-            "playlist_strict_mode": False,
-            "playlist_item_limit": 100,
-            "uuid": job_uuid,
-        }
-        ar = session.post(
-            f"{BASE_UPSTREAM}/add",
-            headers=JSON_HEADERS,
-            json=add_payload,
-            timeout=(5, 18),
-        )
-
-        need_preview = False
-        add_res = {}
-        if ar.status_code == 200:
-            try:
-                add_res = ar.json()
-            except Exception:
-                add_res = {}
-            if add_res.get("status") != "ok":
-                need_preview = True
-        else:
-            need_preview = True
-
-        # 3. Fallback: only call /preview if direct /add was rejected
-        if need_preview:
-            step = "preview"
-            pr = session.post(
-                f"{BASE_UPSTREAM}/preview",
-                headers=JSON_HEADERS,
-                json={"url": target_url, "playlist_item_limit": 100},
-                timeout=(5, min(35.0, max(10.0, deadline - time.monotonic() - 8.0))),
-            )
-            pr.raise_for_status()
-            preview = pr.json()
-            job_uuid = str(preview.get("uuid") or job_uuid).strip()
-            title = str(preview.get("title") or title).strip()
+            job_uuid = str(preview.get("uuid") or uuid.uuid4()).strip()
+            title = str(preview.get("title") or youtube_id or "video").strip()
 
             if fmt != "mp3":
                 avail = [str(x).lower() for x in (preview.get("available_video_formats") or [])]
                 add_format = "mp4" if "mp4" in avail else "any"
                 used_q = pick_video_quality(preview, req_q or "1080")
 
+            # 2. Connect live WebSocket AFTER /preview (falls back to HTTP/2 polling if blocked)
+            step = "socket_connect"
+            cookies_hdr = "; ".join(f"{k}={v}" for k, v in client.cookies.items())
+            buffered = []
+            sid = None
+            try:
+                ws, buffered = ws_open(cookies_hdr)
+                ws_emit(ws, "subscribe", {"uuid": job_uuid})
+            except Exception:
+                ws = None
+                sid = sio_poll_connect(client, deadline)
+                sio_poll_emit(client, sid, "subscribe", {"uuid": job_uuid})
+
+            # 3. Enqueue with full preview_info so /add returns immediately
             step = "add"
-            sio_emit(session, sid, "subscribe", {"uuid": job_uuid})
-            add_payload.update({
+            add_payload = {
+                "url": target_url,
                 "quality": used_q,
                 "format": add_format,
+                "folder": "",
+                "custom_name_prefix": "",
+                "playlist_strict_mode": False,
+                "playlist_item_limit": 100,
                 "uuid": job_uuid,
                 "preview_info": preview,
-            })
-            ar2 = session.post(
-                f"{BASE_UPSTREAM}/add",
-                headers=JSON_HEADERS,
-                json=add_payload,
-                timeout=(5, 18),
+            }
+            add_res, add_err = post_upstream_json(
+                client,
+                "/add",
+                add_payload,
+                read_timeout=35,
+                deadline=deadline,
+                max_tries=1,
             )
-            ar2.raise_for_status()
-            add_res = ar2.json()
-            if add_res.get("status") != "ok":
-                return jsonify({"success": False, "step": step, "error": "Failed to queue download", "details": add_res}), 502
+            if add_err and "timed out" not in add_err.lower():
+                return jsonify({"success": False, "step": step, "error": add_err}), 502
+            if isinstance(add_res, dict) and add_res.get("status") not in (None, "ok"):
+                return jsonify({
+                    "success": False,
+                    "step": step,
+                    "error": "Failed to queue download",
+                    "details": add_res,
+                }), 502
 
-        sio_emit(session, sid, "subscribe", {"uuid": job_uuid})
+            if ws is not None:
+                ws_emit(ws, "subscribe", {"uuid": job_uuid})
+                ws_emit(ws, "resync")
+            else:
+                sio_poll_emit(client, sid, "subscribe", {"uuid": job_uuid})
+                sio_poll_emit(client, sid, "resync")
 
-        # 4. Wait for Socket.IO completion
-        step = "wait_complete"
-        done_item, err = wait_for_job(session, sid, job_uuid, youtube_id, target_url, deadline)
-        if err or not done_item:
-            return jsonify({"success": False, "step": step, "error": err or "Conversion failed"}), 502
+            # 4. Wait for completion push
+            step = "wait_complete"
+            state = {"uuid": job_uuid, "yt_id": youtube_id, "url": target_url, "last": None}
+            if ws is not None:
+                done_item, err = wait_via_ws(ws, buffered, cookies_hdr, state, deadline)
+            else:
+                done_item, err = wait_via_polling(client, sid, state, deadline)
 
-        dl_url = resolve_download_url(done_item, fmt, session)
-        if not dl_url:
+            if err or not done_item:
+                return jsonify({"success": False, "step": step, "error": err or "Conversion failed"}), 502
+
+            dl_url = resolve_download_url(done_item, fmt)
+            if not dl_url:
+                return jsonify({
+                    "success": False,
+                    "step": "resolve_url",
+                    "error": "Download completed without a file URL",
+                    "details": done_item,
+                }), 502
+
+            if done_item.get("title"):
+                title = str(done_item["title"]).strip()
+            elif done_item.get("filename") and title == (youtube_id or "video"):
+                title = re.sub(r"\.[^.]+$", "", str(done_item["filename"])).replace("_", " ").strip()
+
+            result_data = {
+                "title": title,
+                "filename": done_item.get("filename") or "",
+                "server_path": dl_url,
+                "quality": used_q,
+                "youtube_id": youtube_id if is_youtube else None,
+            }
+            RESULT_CACHE.set(cache_key, result_data)
+
             return jsonify({
-                "success": False,
-                "step": "resolve_url",
-                "error": "Download completed without a file URL",
-                "details": done_item,
-            }), 502
-
-        if done_item.get("title"):
-            title = str(done_item["title"]).strip()
-        elif done_item.get("filename") and title == (youtube_id or "video"):
-            title = re.sub(r"\.[^.]+$", "", str(done_item["filename"])).replace("_", " ").strip()
-
-        result_data = {
-            "title": title,
-            "filename": done_item.get("filename") or "",
-            "server_path": dl_url,
-            "quality": used_q,
-            "youtube_id": youtube_id if is_youtube else None,
-        }
-        RESULT_CACHE.set(cache_key, result_data)
-
-        return jsonify({
-            "success": True,
-            "cached": False,
-            "data": {**result_data, "proxy_url": make_proxy_url(base, dl_url)},
-        })
-    except Exception as e:
-        return jsonify({"success": False, "step": step, "error": str(e)}), 502
+                "success": True,
+                "cached": False,
+                "data": {**result_data, "proxy_url": make_proxy_url(base, dl_url)},
+            })
+        except Exception as e:
+            return jsonify({"success": False, "step": step, "error": str(e)}), 502
+        finally:
+            if ws is not None:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
 
 
 if __name__ == "__main__":
